@@ -3,6 +3,8 @@
 Tangentbordsstyrt terminalgränssnitt (TUI) för research.chalmers.se:s API:er. Skrivskyddat.
 Byggt med [Textual](https://textual.textualize.io/) (Python 3.11+).
 
+![Skärmbild från gränssnittet](images/tui-example-publications.png)
+
 ## Kom igång
 
 ```bash
