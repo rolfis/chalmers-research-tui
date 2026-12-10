@@ -20,6 +20,15 @@ TEMPLATE = """\
 # Inställningar för chalmers-research-tui.
 # Den här filen innehåller lösenord: checka aldrig in den och dela den inte.
 
+# Inloggning (Basic auth) som används för alla tjänster som kräver det.
+# Utan inloggning fungerar bara de öppna endpoints, bland annat sökning av
+# publikationer och projekt. Avkommentera och fyll i:
+# user = ""
+# password = ""
+
+# Webbadress som används av "o" (öppna i webbläsaren). Standard visas nedan.
+# web_url = "https://research.chalmers.se"
+
 # Adress till respektive tjänst, utan avslutande snedstreck.
 [services.api]
 url = ""
@@ -33,20 +42,11 @@ url = ""
 [services.organizations]
 url = ""
 
-# Inloggning (Basic auth) som används för alla tjänster som kräver det.
-# Utan inloggning fungerar bara de öppna endpoints, bland annat sökning av
-# publikationer och projekt. Avkommentera och fyll i:
-# user = ""
-# password = ""
-
 # Vill en enskild tjänst ha egen inloggning går det att skriva över per tjänst:
 # [services.persons]
 # url = "..."
 # user = "..."
 # password = "..."
-
-# Webbadress som används av "o" (öppna i webbläsaren). Standard visas nedan.
-# web_url = "https://research.chalmers.se"
 """
 
 
