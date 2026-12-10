@@ -260,6 +260,8 @@ class ResearchApp(App):
             if self.view is view:
                 self._refresh_chrome()
             return
+        if total is None:  # hela listan på en gång: sortera här; sidindelade sorteras av servern
+            items = E.sort_items(view.kind, items)
         view.items = items if start == 0 else [*view.items, *items]
         view.total = total
         view.loaded = True

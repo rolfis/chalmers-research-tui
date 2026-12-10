@@ -36,6 +36,12 @@ WIDTHS = {
     "organization": [36, 50, None],
 }
 
+# Serversortering för sökning och sidindelade listor (fältnamnen provade mot testtjänsterna)
+SORT = {
+    "publication": {"sort": "Year", "sortOrder": "desc"},
+    "project": {"sort": "EndDate", "sortOrder": "desc"},
+}
+
 # (total antal träffar eller None om allt redan är hämtat) hör ihop med listan
 Loader = Callable[[int], Awaitable[tuple[list[dict], "int | None"]]]
 
@@ -116,6 +122,15 @@ def project_span(p: dict) -> tuple[str, str]:
     return start, end
 
 
+def sort_items(kind: str, items: list[dict]) -> list[dict]:
+    """För listor som hämtas hela (utan sort i API:t): samma ordning som SORT, poster utan värde sist."""
+    if kind == "publication":
+        return sorted(items, key=lambda d: str(d.get("Year") or ""), reverse=True)
+    if kind == "project":
+        return sorted(items, key=lambda d: project_span(d)[1], reverse=True)
+    return items
+
+
 def org_name(o: dict, lang: str) -> str:
     return loc(o, lang, "DisplayName", "Name") or "(namnlös enhet)"
 
@@ -125,10 +140,11 @@ def org_name(o: dict, lang: str) -> str:
 def search_loader(c: ResearchClient, kind: str, query: str) -> Loader:
     async def load(start: int):
         if kind == "publication":
-            data = await c.get("publications", "/api/Publications", query=query, max=PAGE, start=start)
+            data = await c.get("publications", "/api/Publications", query=query, max=PAGE, start=start,
+                               **SORT["publication"])
             return _list_from(data, "Publications")
         if kind == "project":
-            data = await c.get("api", "/api/ProjectSearch", query=query, max=PAGE, start=start)
+            data = await c.get("api", "/api/ProjectSearch", query=query, max=PAGE, start=start, **SORT["project"])
             return _list_from(data, "Projects")
         if kind == "person":
             data = await c.get("persons", "/api/Persons", query=query, maxCount=PAGE, start=start)
@@ -141,7 +157,7 @@ def search_loader(c: ResearchClient, kind: str, query: str) -> Loader:
 
 def paged(c: ResearchClient, service: str, path: str, key: str, **params: Any) -> Loader:
     async def load(start: int):
-        return _list_from(await c.get(service, path, max=PAGE, start=start, **params), key)
+        return _list_from(await c.get(service, path, max=PAGE, start=start, **SORT["publication"], **params), key)
 
     return load
 

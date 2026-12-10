@@ -73,6 +73,14 @@ def test_entities_render_without_errors():
     assert E.row("project", PROJECT, "sv")[2:] == ["2021-02-01", "2024-01-31"]
 
 
+def test_sort_items():
+    pubs = [{"Year": 2010}, {"Year": None}, {"Year": 2023}, {"Year": "2015"}]
+    assert [p["Year"] for p in E.sort_items("publication", pubs)] == [2023, "2015", 2010, None]
+    ended = lambda e: {"Contracts": [{"ContractEndDate": e}]}
+    projs = [ended("2020-01-01T00:00:00"), {"EndDate": None}, ended("2026-06-30T00:00:00")]
+    assert [E.project_span(p)[1] for p in E.sort_items("project", projs)] == ["2026-06-30", "2020-01-01", ""]
+
+
 async def test_search_enter_related_back():
     app = make_app()
     async with app.run_test() as pilot:
@@ -93,7 +101,7 @@ async def test_search_enter_related_back():
         await pilot.pause(0.3)
         assert app.view.title.startswith("Publikationer av")
         assert app.view.items[0]["Title"] == "Annan artikel"
-        assert any("cplPersonId=121851" in u for u in calls)
+        assert any("cplPersonId=121851" in u and "sort=Year&sortOrder=desc" in u for u in calls)
 
         await pilot.press("escape")          # tillbaka
         await pilot.pause(0.2)
@@ -107,6 +115,7 @@ async def test_projects_tab_and_language_toggle():
         await pilot.press(*"energy", "enter")
         await pilot.pause(0.3)
         assert app.view.kind == "project" and app.query_one("#results").row_count == 1
+        assert any("ProjectSearch" in u and "sort=EndDate&sortOrder=desc" in u for u in calls)
         assert "Modulära" in str(app.query_one("#results").get_row_at(0)[1])
         await pilot.press("l")
         assert "Modular Control" in str(app.query_one("#results").get_row_at(0)[1])
