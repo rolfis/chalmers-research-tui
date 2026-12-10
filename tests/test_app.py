@@ -1,0 +1,122 @@
+"""Tester mot mockade svar som följer de riktiga svaren från testtjänsterna."""
+import httpx
+import pytest
+
+from research_tui import entities as E
+from research_tui.app import RelatedMenu, ResearchApp
+from research_tui.client import ResearchClient
+from research_tui.config import Config, ServiceConfig
+
+PUB = {
+    "Persons": [
+        {"PersonData": {"FirstName": "Joel", "LastName": "Andersson", "DisplayName": "Joel Håkan Andersson",
+                        "IdentifierCplPersonId": ["121851"], "IdentifierOrcid": ["0000-0001-9065-0741"]},
+         "Organizations": [{"OrganizationData": {
+             "DisplayNameSwe": "Material- och tillverkningsteknik", "DisplayNameEng": "Materials and Manufacturing Technology",
+             "IdentifierLdapCode": ["69sedfak"]}}]},
+        {"PersonData": {"DisplayName": "Josefine Larsson", "IdentifierCplPersonId": ["108157"], "IdentifierOrcid": []},
+         "Organizations": []},
+    ],
+    "Id": "eb5cfca2-bc92-4c0b-967d-aa3d215be466",
+    "DetailsUrlEng": "https://example.org/en/publication/140310",
+    "Title": "Investigation of Homogenization and its Influence on the Repair Welding of Cast Allvac 718Plus",
+    "Year": 2010, "IdentifierCplPubid": ["140310"], "IdentifierDoi": ["10.1002/9781118495223.ch34"],
+    "PublicationType": {"NameSwe": "Paper i proceeding", "NameEng": "Paper in proceeding"},
+    "Source": {"Title": "Proceedings of The 7th International Symposium on Superalloy 718"},
+}
+PROJECT = {
+    "ID": 10010,
+    "ProjectTitleSwe": "Modulära styrsystem (SUNSETS)", "ProjectTitleEng": "Modular Control Systems (SUNSETS)",
+    "StartDate": "0001-01-01T00:00:00", "EndDate": None,
+    "Contracts": [{"ContractStartDate": "2021-02-01T00:00:00", "ContractEndDate": "2024-01-31T00:00:00",
+                   "ContractOrganization": {"Id": "bf39", "NameEng": "The Swedish Energy Agency",
+                                            "DisplayNameSwe": "Energimyndigheten"}}],
+    "Persons": [{"PersonRoleName_sc": "Projektdeltagare",
+                 "Person": {"Id": "ddfda778", "DisplayName": "Maryam Mohiti Ardakani", "IdentifierCid": ["maryamar"],
+                            "OrganizationHome": [{"OrganizationId": "9c95", "TitleSwe": "Doktor"}]}}],
+}
+calls = []
+
+
+def handler(request: httpx.Request) -> httpx.Response:
+    calls.append(str(request.url))
+    p = request.url.path
+    if p == "/api/Publications":
+        return httpx.Response(200, json={"TotalCount": 1, "Publications": [PUB]})
+    if p == "/api/PublicationsConnectedToPerson":
+        return httpx.Response(200, json={"TotalCount": 1, "Publications": [{**PUB, "Title": "Annan artikel"}]})
+    if p.startswith("/api/CompletePublications/"):
+        return httpx.Response(200, json={**PUB, "Abstract": "Ett abstract."})
+    if p == "/api/ProjectSearch":
+        return httpx.Response(200, json={"TotalCount": 1, "Projects": [PROJECT]})
+    if p == "/api/Persons":
+        return httpx.Response(401, text="Authorization has been denied")
+    return httpx.Response(404)
+
+
+CONFIG = Config(services={n: ServiceConfig(url=f"https://{n}.example.org")
+                          for n in ("api", "publications", "persons", "organizations")})
+
+
+def make_app() -> ResearchApp:
+    return ResearchApp(CONFIG, ResearchClient(CONFIG, transport=httpx.MockTransport(handler)))
+
+
+def test_entities_render_without_errors():
+    c = ResearchClient(CONFIG, transport=httpx.MockTransport(handler))
+    for kind, item in [("publication", PUB), ("project", PROJECT),
+                       ("person", PROJECT["Persons"][0]["Person"]), ("organization", {"Id": "x", "NameEng": "Org"})]:
+        for lang in ("sv", "en"):
+            assert len(E.row(kind, item, lang)) == len(E.COLUMNS[kind])
+            E.render_detail(kind, item, lang, False)
+            E.related(c, kind, item, lang)
+    assert E.row("project", PROJECT, "sv")[2:] == ["2021-02-01", "2024-01-31"]
+
+
+async def test_search_enter_related_back():
+    app = make_app()
+    async with app.run_test() as pilot:
+        await pilot.press(*"homogenization", "enter")
+        await pilot.pause(0.3)
+        table = app.query_one("#results")
+        assert table.row_count == 1
+
+        await pilot.press("enter")           # hämta hela posten
+        await pilot.pause(0.3)
+        assert any("CompletePublications" in u for u in calls)
+        assert "Abstract" in str(app.query_one("#detail").render())
+
+        await pilot.press("r")               # relaterat-meny
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, RelatedMenu)
+        await pilot.press("enter")           # första alternativet: publikationer av författare 1
+        await pilot.pause(0.3)
+        assert app.view.title.startswith("Publikationer av")
+        assert app.view.items[0]["Title"] == "Annan artikel"
+        assert any("cplPersonId=121851" in u for u in calls)
+
+        await pilot.press("escape")          # tillbaka
+        await pilot.pause(0.2)
+        assert app.view.title == 'Sök "homogenization"'
+
+
+async def test_projects_tab_and_language_toggle():
+    app = make_app()
+    async with app.run_test() as pilot:
+        await pilot.press("escape", "2")  # esc → fokus på lista, 2 → projekt (fokuserar sökfältet)
+        await pilot.press(*"energy", "enter")
+        await pilot.pause(0.3)
+        assert app.view.kind == "project" and app.query_one("#results").row_count == 1
+        assert "Modulära" in str(app.query_one("#results").get_row_at(0)[1])
+        await pilot.press("l")
+        assert "Modular Control" in str(app.query_one("#results").get_row_at(0)[1])
+
+
+async def test_login_required_is_explained():
+    app = make_app()
+    async with app.run_test() as pilot:
+        await pilot.press("escape", "3")
+        await pilot.press(*"larsson", "enter")
+        await pilot.pause(0.3)
+        assert "kräver inloggning" in app.message
+        assert "inställningsfilen" in app.message

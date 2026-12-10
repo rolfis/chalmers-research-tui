@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# Lokala inställningar med lösenord: får aldrig checkas in
+config.toml
+*.local.toml
+.env
+
+# Editor/OS
+.DS_Store
+.vscode/
+.idea/

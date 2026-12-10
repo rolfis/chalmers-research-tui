@@ -1,0 +1,19 @@
+[project]
+name = "research-tui"
+version = "0.1.0"
+description = "Tangentbordsstyrt terminalgränssnitt för research.chalmers.se:s API:er (skrivskyddat)"
+requires-python = ">=3.11"
+dependencies = ["textual>=0.80", "httpx>=0.27"]
+
+[project.scripts]
+research-tui = "research_tui.app:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["research_tui"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

@@ -1,0 +1,429 @@
+"""Textual-appen: sök, bläddra, gå vidare till relaterade poster. Allt med tangentbordet."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import webbrowser
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from rich.json import JSON
+from rich.text import Text
+from textual import work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.widgets import DataTable, Footer, Header, Input, OptionList, Static
+from textual.widgets.option_list import Option
+
+from . import entities as E
+from . import config as cfgmod
+from .client import ApiError, ResearchClient
+from .config import Config, ConfigError
+
+HELP = """\
+[b]Sökning[/b]
+  1-4        byt mellan publikationer, projekt, personer, enheter
+  /          sök (Enter kör sökningen, Esc tillbaka till listan)
+
+[b]Navigering[/b]
+  j / k      ner / upp          g / G   först / sist
+  Ctrl+d/u   sida ner / upp     Enter   hämta hela posten
+  r          relaterat (publikationer, projekt, personer, enheter)
+  Esc / Backspace   tillbaka till föregående lista
+
+[b]Övrigt[/b]
+  x          visa rått JSON     l   byt språk (sv/en)
+  y          kopiera ID         o   öppna i webbläsaren
+  q          avsluta            ?   den här hjälpen
+"""
+
+
+@dataclass
+class ViewState:
+    kind: str
+    title: str
+    loader: E.Loader
+    items: list[dict] = field(default_factory=list)
+    total: int | None = None
+    loaded: bool = False
+    cursor: int = 0
+
+    @property
+    def has_more(self) -> bool:
+        return self.total is not None and len(self.items) < self.total
+
+
+class RelatedMenu(ModalScreen["E.Related | None"]):
+    BINDINGS = [
+        Binding("escape", "close", "Stäng"),
+        Binding("j", "down", show=False),
+        Binding("k", "up", show=False),
+    ]
+    DEFAULT_CSS = """
+    RelatedMenu { align: center middle; }
+    RelatedMenu > Vertical { width: 70; height: auto; max-height: 80%;
+        border: round $accent; background: $surface; padding: 0 1; }
+    """
+
+    def __init__(self, options: list[E.Related]) -> None:
+        super().__init__()
+        self.options = options
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static("[b]Gå vidare till[/b]  (Enter väljer, Esc stänger)")
+            yield OptionList(*[Option(o.label) for o in self.options])
+
+    def on_mount(self) -> None:
+        self.query_one(OptionList).focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(self.options[event.option_index])
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def action_down(self) -> None:
+        self.query_one(OptionList).action_cursor_down()
+
+    def action_up(self) -> None:
+        self.query_one(OptionList).action_cursor_up()
+
+
+class HelpScreen(ModalScreen[None]):
+    BINDINGS = [Binding("escape,q,question_mark", "close", "Stäng")]
+    DEFAULT_CSS = """
+    HelpScreen { align: center middle; }
+    HelpScreen > Static { width: 68; height: auto; border: round $accent;
+        background: $surface; padding: 1 2; }
+    """
+
+    def compose(self) -> ComposeResult:
+        yield Static(HELP)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class ResearchApp(App):
+    TITLE = "research.chalmers.se"
+    CSS = """
+    #tabs { height: 1; padding: 0 1; background: $boost; }
+    #search { margin: 0 0; }
+    #main { height: 1fr; }
+    #results { width: 55%; }
+    #detailbox { width: 45%; border-left: solid $primary; padding: 0 1; }
+    #status { height: 1; padding: 0 1; color: $text-muted; }
+    """
+    BINDINGS = [
+        Binding("1", "kind('publication')", "Publ.", show=False),
+        Binding("2", "kind('project')", "Projekt", show=False),
+        Binding("3", "kind('person')", "Personer", show=False),
+        Binding("4", "kind('organization')", "Enheter", show=False),
+        Binding("slash", "focus_search", "Sök"),
+        Binding("r", "related", "Relaterat"),
+        Binding("escape", "back", "Tillbaka"),
+        Binding("backspace", "back", show=False),
+        Binding("x", "raw", "JSON"),
+        Binding("l", "lang", "Språk"),
+        Binding("y", "copy_id", "Kopiera ID"),
+        Binding("o", "open_web", "Webb"),
+        Binding("j", "down", show=False),
+        Binding("k", "up", show=False),
+        Binding("g", "top", show=False),
+        Binding("G", "bottom", show=False),
+        Binding("ctrl+d", "pagedown", show=False),
+        Binding("ctrl+u", "pageup", show=False),
+        Binding("question_mark", "help", "Hjälp"),
+        Binding("q", "quit", "Avsluta"),
+    ]
+
+    def __init__(self, config: Config, client: ResearchClient | None = None) -> None:
+        super().__init__()
+        self.config = config
+        self.client = client or ResearchClient(config)
+        self.kind = "publication"
+        self.lang = "sv"
+        self.raw = False
+        self.view: ViewState = ViewState("publication", "", E.empty())
+        self.history: list[ViewState] = []
+        self.roots: dict[str, ViewState] = {}
+        self.fulls: set[int] = set()
+        self.message = ""
+        self._fetching = False
+        self.web_base = config.web_url
+
+    # ------------------------------------------------------------------ layout
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static(id="tabs")
+        yield Input(id="search")
+        with Horizontal(id="main"):
+            yield DataTable(id="results", cursor_type="row", zebra_stripes=True)
+            with VerticalScroll(id="detailbox"):
+                yield Static(id="detail")
+        yield Static(id="status")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self._refresh_chrome()
+        self.query_one("#detail", Static).update(Text.from_markup(HELP))
+        self.query_one("#search", Input).focus()
+        for w in self.config.warnings:
+            self.notify(w, severity="warning", timeout=12)
+
+    async def on_unmount(self) -> None:
+        await self.client.aclose()
+
+    # ------------------------------------------------------------------ vyer
+
+    def _refresh_chrome(self) -> None:
+        parts = []
+        for i, k in enumerate(E.KINDS, 1):
+            label = f"{i} {E.KIND_LABEL[k]}"
+            parts.append(f"[reverse] {label} [/]" if k == self.kind else f" {label} ")
+        self.query_one("#tabs", Static).update("  ".join(parts))
+        self.query_one("#search", Input).placeholder = f"Sök {E.KIND_LABEL[self.kind].lower()} …  (Enter)"
+
+        crumbs = " › ".join(v.title for v in [*self.history, self.view] if v.title)
+        if self.view.loaded or self.view.items:
+            total = self.view.total if self.view.total is not None else len(self.view.items)
+            count = f"  [{len(self.view.items)}/{total}]"
+        else:
+            count = ""
+        auth = "inloggad" if self.client.has_auth else "ej inloggad"
+        msg = f"  ⚠ {self.message}" if self.message else ""
+        self.query_one("#status", Static).update(
+            Text(f"{self.lang} · {auth} · {crumbs}{count}{msg}", overflow="ellipsis", no_wrap=True)
+        )
+
+    def _render_table(self) -> None:
+        table = self.query_one("#results", DataTable)
+        table.clear(columns=True)
+        for label, width in zip(E.COLUMNS[self.view.kind], E.WIDTHS[self.view.kind]):
+            table.add_column(label, width=width)
+        for i, item in enumerate(self.view.items):
+            table.add_row(*E.row(self.view.kind, item, self.lang), key=str(i))
+        if self.view.items:
+            table.move_cursor(row=min(self.view.cursor, len(self.view.items) - 1))
+        self._show_detail()
+        self._refresh_chrome()
+
+    def _current(self) -> dict | None:
+        if 0 <= self.view.cursor < len(self.view.items):
+            return self.view.items[self.view.cursor]
+        return None
+
+    def _show_detail(self) -> None:
+        item = self._current()
+        box = self.query_one("#detail", Static)
+        if item is None:
+            box.update("")
+            return
+        if self.raw:
+            box.update(JSON(json.dumps(item, ensure_ascii=False, default=str)))
+        else:
+            box.update(E.render_detail(self.view.kind, item, self.lang, id(item) in self.fulls))
+
+    def open_view(self, view: ViewState, push: bool = True) -> None:
+        if push and (self.view.items or self.view.title):
+            self.history.append(self.view)
+        self.view = view
+        self.kind = view.kind
+        self.message = ""
+        self._render_table()
+        if not view.loaded:
+            self._fetch(view, 0)
+        self.query_one("#results", DataTable).focus()
+
+    @work(exclusive=True, group="fetch")
+    async def _fetch(self, view: ViewState, start: int) -> None:
+        self._fetching = True
+        self.message = ""
+        self.query_one("#status", Static).update(f"Hämtar … {view.title}")
+        try:
+            items, total = await view.loader(start)
+        except ApiError as exc:
+            self.message = str(exc)
+            view.loaded = True
+            self._fetching = False
+            if self.view is view:
+                self._render_table()
+            return
+        except Exception as exc:  # oväntat fel ska inte krascha gränssnittet
+            self.message = f"Oväntat fel: {exc.__class__.__name__}: {exc}"
+            self._fetching = False
+            if self.view is view:
+                self._refresh_chrome()
+            return
+        view.items = items if start == 0 else [*view.items, *items]
+        view.total = total
+        view.loaded = True
+        self._fetching = False
+        if self.view is view:
+            self._render_table()
+            if not view.items:
+                self.message = "Inga träffar."
+                self._refresh_chrome()
+
+    @work(exclusive=True, group="full")
+    async def _fetch_full(self, view: ViewState, item: dict) -> None:
+        ep = E.full_endpoint(view.kind, item)
+        if ep is None:
+            self.notify("Posten saknar id att hämta med.", severity="warning")
+            return
+        try:
+            full = await self.client.get(*ep)
+        except ApiError as exc:
+            self.notify(str(exc), severity="error", timeout=8)
+            return
+        if isinstance(full, dict):
+            item.update(full)
+            self.fulls.add(id(item))
+        if self.view is view and self._current() is item:
+            self._show_detail()
+
+    # ------------------------------------------------------------------ händelser
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        q = event.value.strip()
+        title = f'Sök "{q}"' if q else f"Alla {E.KIND_LABEL[self.kind].lower()}"
+        view = ViewState(self.kind, title, E.search_loader(self.client, self.kind, q))
+        self.history.clear()
+        self.view = ViewState(self.kind, "", E.empty())  # undvik att roten läggs i historiken
+        self.roots[self.kind] = view
+        self.open_view(view, push=False)
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.row_key is None or event.row_key.value is None:
+            return
+        self.view.cursor = int(event.row_key.value)
+        self._show_detail()
+        if self.view.has_more and not self._fetching and self.view.cursor >= len(self.view.items) - 5:
+            self._fetch(self.view, len(self.view.items))
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        item = self._current()
+        if item is not None and id(item) not in self.fulls:
+            self._fetch_full(self.view, item)
+
+    # ------------------------------------------------------------------ åtgärder
+
+    def action_kind(self, kind: str) -> None:
+        self.kind = kind
+        self.history.clear()
+        self.view = self.roots.get(kind) or ViewState(kind, "", E.empty())
+        self.message = ""
+        self._render_table()
+        self.query_one("#search", Input).focus()
+
+    def action_focus_search(self) -> None:
+        self.query_one("#search", Input).focus()
+
+    def action_back(self) -> None:
+        if isinstance(self.focused, Input):
+            self.query_one("#results", DataTable).focus()
+            return
+        if not self.history:
+            return
+        self.view = self.history.pop()
+        self.kind = self.view.kind
+        self.message = ""
+        self._render_table()
+        if not self.view.loaded:
+            self._fetch(self.view, 0)
+
+    def action_related(self) -> None:
+        item = self._current()
+        if item is None:
+            return
+        options = E.related(self.client, self.view.kind, item, self.lang)
+        if not options:
+            self.notify("Inget relaterat att visa för den här posten.")
+            return
+
+        def chosen(opt: E.Related | None) -> None:
+            if opt is not None:
+                self.open_view(ViewState(opt.kind, opt.title, opt.loader))
+
+        self.push_screen(RelatedMenu(options), chosen)
+
+    def action_raw(self) -> None:
+        self.raw = not self.raw
+        self._show_detail()
+
+    def action_lang(self) -> None:
+        self.lang = "en" if self.lang == "sv" else "sv"
+        self._render_table()
+
+    def action_copy_id(self) -> None:
+        item = self._current()
+        if item is None:
+            return
+        value = E.primary_id(self.view.kind, item)
+        self.copy_to_clipboard(value)
+        self.notify(f"Kopierade {value}")
+
+    def action_open_web(self) -> None:
+        item = self._current()
+        url = E.web_url(self.view.kind, item, self.lang, self.web_base) if item else ""
+        if url:
+            webbrowser.open(url)
+            self.notify(f"Öppnar {url}")
+        else:
+            self.notify("Ingen webbadress känd för den här typen.", severity="warning")
+
+    def action_help(self) -> None:
+        self.push_screen(HelpScreen())
+
+    def _table(self) -> DataTable:
+        return self.query_one("#results", DataTable)
+
+    def action_down(self) -> None:
+        self._table().action_cursor_down()
+
+    def action_up(self) -> None:
+        self._table().action_cursor_up()
+
+    def action_top(self) -> None:
+        self._table().action_scroll_top()
+        if self.view.items:
+            self._table().move_cursor(row=0)
+
+    def action_bottom(self) -> None:
+        if self.view.items:
+            self._table().move_cursor(row=len(self.view.items) - 1)
+
+    def action_pagedown(self) -> None:
+        self._table().action_page_down()
+
+    def action_pageup(self) -> None:
+        self._table().action_page_up()
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        prog="research-tui", description="Terminalgränssnitt för research.chalmers.se:s API:er."
+    )
+    parser.add_argument("--config", metavar="FIL", type=Path, help="inställningsfil (standard visas av --init)")
+    parser.add_argument("--init", action="store_true", help="skapa en tom inställningsfil och avsluta")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.init:
+            path = cfgmod.write_template(args.config)
+            print(f"Skapade {path}\nFyll i adresserna (och ev. user/password) och kör sedan research-tui.")
+            return
+        config = cfgmod.load(args.config)
+    except ConfigError as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(2)
+    ResearchApp(config).run()
+
+
+if __name__ == "__main__":
+    main()
