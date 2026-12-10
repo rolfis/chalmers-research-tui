@@ -45,7 +45,7 @@ def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"TotalCount": 1, "Publications": [PUB]})
     if p == "/api/PublicationsConnectedToPerson":
         return httpx.Response(200, json={"TotalCount": 1, "Publications": [{**PUB, "Title": "Annan artikel"}]})
-    if p.startswith("/api/CompletePublications/"):
+    if p.startswith("/api/CachedCompletePublication/"):
         return httpx.Response(200, json={**PUB, "Abstract": "Ett abstract."})
     if p == "/api/ProjectSearch":
         return httpx.Response(200, json={"TotalCount": 1, "Projects": [PROJECT]})
@@ -71,6 +71,26 @@ def test_entities_render_without_errors():
             E.render_detail(kind, item, lang, False)
             E.related(c, kind, item, lang)
     assert E.row("project", PROJECT, "sv")[2:] == ["2021-02-01", "2024-01-31"]
+
+
+def test_web_url_uses_configured_base():
+    assert E.web_url("publication", PUB, "en", "https://web.test") == "https://web.test/en/publication/140310"
+    assert E.web_url("project", PROJECT, "sv", "https://web.test") == "https://web.test/project/?id=10010"
+
+
+def test_publication_details():
+    serial = {"Volume": "167", "PageStart": "270", "PageEnd": "277", "Title": None,
+              "SourceSerial": {"Title": "Carbon", "Publisher": "Elsevier Ltd",
+                               "Type": {"DescriptionSwe": "Tidskrift", "DescriptionEng": "Journal"}}}
+    pub = {**PUB, "Source": serial, "Abstract": "Rad ett<br />rad två &amp; <em>tre</em>",
+           "Conference": {"Name": "SEFI 2021", "StartDate": "2021-09-12T22:00:00", "EndDate": "2021-09-15T22:00:00"}}
+    text = E.render_detail("publication", pub, "sv", True).plain
+    assert "Tidskrift: Carbon" in text and "vol. 167, s. 270–277" in text and "Förlag: Elsevier Ltd" in text
+    assert "Rad ett\nrad två & tre" in text
+    assert "2021-09-13 – 2021-09-16" in text
+    assert "Källa: Proceedings" in E.render_detail("publication", PUB, "sv", False).plain
+    assert E.full_endpoint("publication", PUB) == ("publications", f"/api/CachedCompletePublication/{PUB['Id']}")
+    assert E.day("2010-05-28T13:15:00") == "2010-05-28" and E.day("2022-06-02T22:00:00") == "2022-06-03"
 
 
 def test_sort_items():
@@ -119,8 +139,8 @@ async def test_search_enter_related_back():
 
         await pilot.press("enter")           # hämta hela posten
         await pilot.pause(0.3)
-        assert any("CompletePublications" in u for u in calls)
-        assert "Abstract" in str(app.query_one("#detail").render())
+        assert any("/api/CachedCompletePublication/" in u for u in calls)
+        assert "Ett abstract." in str(app.query_one("#detail").render())
 
         await pilot.press("r")               # relaterat-meny
         await pilot.pause(0.2)

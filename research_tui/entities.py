@@ -6,8 +6,12 @@ Organizations kräver inloggning) är koden medvetet tolerant.
 """
 from __future__ import annotations
 
+import html
+import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 
 from rich.text import Text
 
@@ -187,8 +191,12 @@ def whole(c: ResearchClient, service: str, path: str, *keys: str, **params: Any)
 
 
 def single(item: dict) -> Loader:
+    return listed([item])
+
+
+def listed(items: list[dict]) -> Loader:
     async def load(start: int):
-        return [item], None
+        return list(items), None
 
     return load
 
@@ -241,7 +249,7 @@ def _extras(t: Text, d: dict, shown: set[str]) -> None:
     rest = [
         (k, v)
         for k, v in d.items()
-        if k not in shown and isinstance(v, (str, int, float, bool)) and v not in ("", None)
+        if k not in shown and isinstance(v, (str, int, float, bool)) and v not in ("", None) and v is not False
     ]
     if rest:
         _heading(t, "Övriga fält")
@@ -249,26 +257,178 @@ def _extras(t: Text, d: dict, shown: set[str]) -> None:
             _kv(t, k, v)
 
 
-def render_detail(kind: str, d: dict, lang: str, is_full: bool) -> Text:
+def strip_html(s: Any) -> str:
+    """Sammanfattningar innehåller enstaka <br>, <strong> och <em>: radbryt på <br>, släng resten."""
+    if not isinstance(s, str):
+        return ""
+    s = re.sub(r"<\s*br\s*/?\s*>", "\n", s, flags=re.I)
+    s = html.unescape(re.sub(r"<[^>]+>", "", s))
+    return re.sub(r"\n{3,}", "\n\n", s).strip()
+
+
+def ident(d: dict, typ: str) -> str:
+    """Värden ur listan Identifiers med en viss typ (DOI, WOS_ID, ISSN …), kommaseparerade."""
+    vals = [i.get("Value") for i in d.get("Identifiers") or [] if (i.get("Type") or {}).get("Value") == typ]
+    return ", ".join(dict.fromkeys(v for v in vals if v))
+
+
+def day(s: Any) -> str:
+    """Datum ur en tidsstämpel. Nyare poster lagrar svensk midnatt i UTC (2021-09-12T22:00 = den 13:e),
+    äldre CPL-importer lokal tid (13:15), så 22 och 23 räknas som nästa dag och allt annat som samma."""
+    if not isinstance(s, str) or s.startswith("0001"):
+        return ""
+    try:
+        t = datetime.fromisoformat(s.rstrip("Z"))
+    except ValueError:
+        return s[:10]
+    return (t + timedelta(days=1) if t.hour >= 22 else t).date().isoformat()
+
+
+def pub_source(d: dict, lang: str) -> tuple[str, str]:
+    """(etikett, värde) för var publikationen ingår: tidskriftens namn, annars källans titel."""
+    src = d.get("Source") or {}
+    serial = src.get("SourceSerial") or {}
+    if serial.get("Title"):
+        return loc(serial.get("Type"), lang, "Description") or "Källa", serial["Title"]
+    return "Källa", src.get("Title") or ""
+
+
+def _citation(src: dict) -> str:
+    parts = []
+    if src.get("Volume"):
+        parts.append(f"vol. {src['Volume']}")
+    if src.get("Issue"):
+        parts.append(f"nr {src['Issue']}")
+    pages = "–".join(x for x in (src.get("PageStart"), src.get("PageEnd")) if x)
+    if pages:
+        parts.append(f"s. {pages}")
+    if src.get("ArticleNo"):
+        parts.append(f"art.nr {src['ArticleNo']}")
+    return ", ".join(parts)
+
+
+def _link(url: str, base: str) -> str:
+    return url if "://" in url or not base else f"{base}/{url.lstrip('/')}"
+
+
+def _render_publication(t: Text, d: dict, lang: str, base: str) -> set[str]:
+    t.append((d.get("Title") or "(utan titel)") + "\n", style="bold")
+    meta = [str(d.get("Year") or ""), loc(d.get("PublicationType"), lang, "Name"), loc(d.get("Language"), lang, "Name")]
+    t.append(" · ".join(x for x in meta if x) + "\n", style="dim")
+    _kv(t, "Typ (annan)", d.get("PublicationTypeOther"))
+
+    src = d.get("Source") or {}
+    serial = src.get("SourceSerial") or {}
+    label, value = pub_source(d, lang)
+    _kv(t, label, value)
+    _kv(t, "Volym/sidor", _citation(src))
+    _kv(t, "ISSN", ", ".join(x for x in (ident(serial, "ISSN"), ident(serial, "EISSN")) if x))
+    publishers = [org_name(o.get("OrganizationData") or {}, lang) for o in d.get("Organizations") or []
+                  if (o.get("Role") or {}).get("NameEng") == "Publisher"]
+    _kv(t, "Förlag", "; ".join(dict.fromkeys(x for x in [*publishers, serial.get("Publisher")] if x)))
+    _kv(t, "Omfång", f"{d['Extent']} s." if d.get("Extent") else "")
+
+    conf = d.get("Conference") or {}
+    if conf.get("Name"):
+        where = ", ".join(x for x in (conf.get("City"), loc(conf.get("Country"), lang, "Name")) if x)
+        when = " – ".join(dict.fromkeys(x for x in (day(conf.get("StartDate")), day(conf.get("EndDate"))) if x))
+        _kv(t, "Konferens", "  ".join(x for x in (conf["Name"], where, when) if x))
+    for s in d.get("Series") or []:
+        item = s.get("SerialItem") or {}
+        _kv(t, "Serie", " ".join(x for x in (loc(item, lang, "Title"), s.get("SerialNumber")) if x))
+
+    if d.get("DispDate") or d.get("DispPlace"):
+        # Bara datum, som på webben: klockslaget är UTC i nyare poster och lokal tid i äldre
+        _kv(t, "Disputation", ", ".join(x for x in (day(d.get("DispDate")), d.get("DispPlace")) if x))
+        _kv(t, "Opponent", d.get("DispOpponent"))
+        _kv(t, "Länk", d.get("DispUri"))
+
+    _kv(t, "DOI", ", ".join(d.get("IdentifierDoi") or []))
+    _kv(t, "Research-ID", first(d, "IdentifierCplPubid"))
+    _kv(t, "Scopus", first(d, "IdentifierScopusId"))
+    _kv(t, "Web of Science", ident(d, "WOS_ID"))
+    _kv(t, "PubMed", first(d, "IdentifierPubmedId"))
+    _kv(t, "ISBN", ", ".join(d.get("IdentifierIsbn") or []))
+
+    abstract = strip_html(d.get("Abstract"))
+    if abstract:
+        _heading(t, "Sammanfattning")
+        t.append(abstract + "\n")
+    popular = strip_html(loc(d, lang, "PopularDescription"))
+    if popular:
+        _heading(t, "Populärvetenskaplig beskrivning")
+        t.append(popular + "\n")
+
+    keywords = [k.get("Value", "").strip() for k in d.get("Keywords") or []]
+    if any(keywords):
+        _heading(t, "Nyckelord")
+        t.append(", ".join(k for k in keywords if k) + "\n")
+
+    groups: dict[str, list[str]] = {}
+    for c in d.get("Categories") or []:
+        groups.setdefault(loc(c.get("Type"), lang, "Name"), []).append(loc(c, lang, "Name"))
+    if groups:
+        _heading(t, "Ämnen och områden")
+        for typ, names in groups.items():
+            if typ:
+                t.append(f"  {typ}\n", style="dim")
+            t.append(f"    {', '.join(n for n in names if n)}\n")
+
+    _heading(t, "Författare")
+    for p in sorted(d.get("Persons") or [], key=lambda p: p.get("Order") or 0):
+        pd = p.get("PersonData") or {}
+        role = p.get("Role") or {}
+        orgs = [loc(o.get("OrganizationData"), lang, "DisplayName") for o in p.get("Organizations") or []]
+        t.append(f"  {person_name(pd)}")
+        if role.get("NameEng") not in (None, "Author"):
+            t.append(f" ({loc(role, lang, 'Name').lower()})")
+        if orgs:
+            t.append(f"  – {'; '.join(x for x in orgs if x)}", style="dim")
+        t.append("\n")
+
+    if d.get("Project"):
+        _heading(t, "Projekt")
+        for p in d["Project"]:
+            pd = p.get("ProjectData") or {}
+            t.append(f"  {project_title(pd, lang)}")
+            t.append(f"  ({pd.get('ID') or p.get('ChalmersResearchProjectId') or ''})\n", style="dim")
+    papers = d.get("CachedIncludedPapers") or []
+    if papers or d.get("IncludedManuscripts"):
+        _heading(t, "Ingående artiklar")
+        for p in papers:
+            t.append(f"  {p.get('Year') or '    '}  ", style="dim")
+            t.append(f"{p.get('Title') or '(utan titel)'}\n")
+        for m in sorted(d.get("IncludedManuscripts") or [], key=lambda m: m.get("Order") or 0):
+            t.append("  manus ", style="dim")
+            t.append(f"{m.get('Title') or ''}\n")
+    if d.get("Datasets"):
+        _heading(t, "Dataset")
+        for ds in d["Datasets"]:
+            t.append(f"  {ds.get('Title') or ''}")
+            if ident(ds, "DOI"):
+                t.append(f"  doi:{ident(ds, 'DOI')}", style="dim")
+            t.append("\n")
+    if d.get("DataObjects"):
+        _heading(t, "Fulltext och länkar")
+        for o in d["DataObjects"]:
+            typ = loc(o.get("DataObjectType"), lang, "Name") or "Länk"
+            flags = " · ".join(x for x in ("open access" if o.get("IsOpenAccess") else "",
+                                           f"embargo till {date(o['EmbargoDate'])}" if o.get("EmbargoDate") else "") if x)
+            t.append(f"  {typ}" + (f" ({flags})" if flags else "") + ": ", style="dim")
+            t.append(f"{_link(o.get('Url') or '', base)}\n")
+
+    return {"Title", "Year", "Id", "Abstract", "Extent", "PublicationTypeOther", "DetailsUrlSwe", "DetailsUrlEng",
+            "DispDate", "DispDateEnd", "DispPlace", "DispOpponent", "DispUri", "PopularDescriptionSwe",
+            "PopularDescriptionEng", "HasPersons", "HasOrganizations"}
+
+
+def render_detail(kind: str, d: dict, lang: str, is_full: bool, base: str = "") -> Text:
     t = Text()
     shown: set[str] = set()
     hint = "" if is_full else "\nTryck Enter för att hämta hela posten."
 
     if kind == "publication":
-        t.append((d.get("Title") or "(utan titel)") + "\n", style="bold")
-        t.append(f"{d.get('Year') or ''} · {loc(d.get('PublicationType'), lang, 'Name')}\n", style="dim")
-        _kv(t, "Källa", (d.get("Source") or {}).get("Title"))
-        _kv(t, "DOI", first(d, "IdentifierDoi"))
-        _kv(t, "Research-ID", first(d, "IdentifierCplPubid"))
-        _heading(t, "Författare")
-        for p in d.get("Persons") or []:
-            pd = p.get("PersonData") or {}
-            orgs = [loc(o.get("OrganizationData"), lang, "DisplayName") for o in p.get("Organizations") or []]
-            t.append(f"  {person_name(pd)}")
-            if orgs:
-                t.append(f"  – {'; '.join(x for x in orgs if x)}", style="dim")
-            t.append("\n")
-        shown |= {"Title", "Year", "Id"}
+        shown |= _render_publication(t, d, lang, base)
     elif kind == "project":
         t.append(project_title(d, lang) + "\n", style="bold")
         s, e = project_span(d)
@@ -355,6 +515,15 @@ def related(c: ResearchClient, kind: str, d: dict, lang: str) -> list[Related]:
                         paged(c, "publications", "/api/PublicationsConnectedToOrganization",
                               "Publications", ldapCode=code, recursiveSearch="true"),
                     ))
+        for p in d.get("Project") or []:
+            pd = p.get("ProjectData") or {}
+            if pd.get("ID"):
+                title = project_title(pd, lang)
+                out.append(Related(f"Projekt: {title}", "project", title, single(pd)))
+        if d.get("CachedIncludedPapers"):
+            papers = d["CachedIncludedPapers"]
+            out.append(Related(f"Ingående artiklar ({len(papers)})", "publication",
+                               f"Ingår i {d.get('Title') or ''}", listed(papers)))
     elif kind == "project":
         for p in (d.get("Persons") or [])[:10]:
             pe = p.get("Person") or {}
@@ -406,7 +575,7 @@ def related(c: ResearchClient, kind: str, d: dict, lang: str) -> list[Related]:
 def full_endpoint(kind: str, d: dict) -> tuple[str, str] | None:
     """Tjänst och sökväg för att hämta hela posten, om id finns."""
     if kind == "publication" and d.get("Id"):
-        return "publications", f"/api/CompletePublications/{d['Id']}"
+        return "publications", f"/api/CachedCompletePublication/{d['Id']}"
     if kind == "project" and (d.get("ID") or d.get("Id")):
         return "api", f"/api/Projects/{d.get('ID') or d.get('Id')}"
     if kind == "person" and d.get("Id"):
@@ -428,7 +597,12 @@ def primary_id(kind: str, d: dict) -> str:
 
 def web_url(kind: str, d: dict, lang: str, base: str) -> str:
     if kind == "publication":
-        return d.get("DetailsUrlSwe" if lang == "sv" else "DetailsUrlEng") or d.get("DetailsUrlEng") or ""
+        url = d.get("DetailsUrlSwe" if lang == "sv" else "DetailsUrlEng") or d.get("DetailsUrlEng") or ""
+        if not url:
+            return ""
+        # Dokumentets adress pekar på produktionssajten; behåll bara sökvägen och använd konfigurerad bas
+        parts = urlsplit(url)
+        return f"{base}{parts.path}" + (f"?{parts.query}" if parts.query else "")
     if kind == "project" and (d.get("ID") or d.get("Id")):
         prefix = "" if lang == "sv" else "/en"
         return f"{base}{prefix}/project/?id={d.get('ID') or d.get('Id')}"

@@ -237,7 +237,7 @@ class ResearchApp(App):
         if self.raw:
             box.update(JSON(json.dumps(item, ensure_ascii=False, default=str)))
         else:
-            box.update(E.render_detail(self.view.kind, item, self.lang, id(item) in self.fulls))
+            box.update(E.render_detail(self.view.kind, item, self.lang, id(item) in self.fulls, self.web_base))
 
     def open_view(self, view: ViewState, push: bool = True) -> None:
         if push and (self.view.items or self.view.title):
