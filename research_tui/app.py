@@ -120,7 +120,7 @@ class ResearchApp(App):
     #main.stacked { layout: vertical; }
     #main.stacked #results { width: 100%; height: 1fr; }
     #main.stacked #detailbox { width: 100%; height: 1fr; border-left: none; border-top: solid $primary; }
-    #status { height: 1; padding: 0 1; color: $text-muted; }
+    #status { height: 1; padding: 0 1; background: $primary-darken-2; color: $text; text-align: right; }
     """
     BINDINGS = [
         Binding("1", "kind('publication')", "Publ.", show=False),
@@ -204,7 +204,7 @@ class ResearchApp(App):
         auth = "inloggad" if self.client.has_auth else "ej inloggad"
         msg = f"  ⚠ {self.message}" if self.message else ""
         self.query_one("#status", Static).update(
-            Text(f"{self.lang} · {auth} · {crumbs}{count}{msg}", overflow="ellipsis", no_wrap=True)
+            Text(f"{self.lang} · {auth} · {crumbs}{count}{msg}", overflow="ellipsis", no_wrap=True, justify="right")
         )
 
     def _render_table(self) -> None:
