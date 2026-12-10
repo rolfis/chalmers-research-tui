@@ -81,6 +81,34 @@ def test_sort_items():
     assert [E.project_span(p)[1] for p in E.sort_items("project", projs)] == ["2026-06-30", "2020-01-01", ""]
 
 
+def test_fit_widths_fill_available_space():
+    for kind in ("publication", "project"):
+        for total in (88, 160):
+            w = E.fit_widths(kind, total)
+            assert sum(w) + 2 * len(w) + 2 == total
+            assert all(x >= m for x, m in zip(w, E.WIDTHS[kind]) if m)
+    assert E.fit_widths("publication", 30) == [5, 16, 42, 10]  # smalt fönster: minsta bredder
+
+
+async def test_layout_toggle():
+    app = make_app()
+    async with app.run_test(size=(160, 40)) as pilot:
+        await pilot.press(*"homogenization", "enter")
+        await pilot.pause(0.3)
+        table = app.query_one("#results")
+        narrow = table.ordered_columns[2].width
+        assert narrow == E.fit_widths("publication", 88)[2]
+        await pilot.press("v")
+        await pilot.pause(0.1)
+        assert app.query_one("#main").has_class("stacked")
+        assert table.ordered_columns[2].width == E.fit_widths("publication", 160)[2] > narrow
+        assert table.size.width == 160 and app.query_one("#detailbox").region.y > table.region.y
+        await pilot.press("v")
+        await pilot.pause(0.1)
+        assert not app.query_one("#main").has_class("stacked")
+        assert table.ordered_columns[2].width == narrow
+
+
 async def test_search_enter_related_back():
     app = make_app()
     async with app.run_test() as pilot:

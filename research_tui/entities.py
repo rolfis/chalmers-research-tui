@@ -28,13 +28,29 @@ COLUMNS = {
     "organization": ["Namn", "Sökväg", "Typ"],
 }
 
-# Fasta kolumnbredder (None = resten); gör att alla kolumner syns i listan
+# Kolumnbredder; för publikationer och projekt är de minsta bredder som fit_widths utgår från
+# (None = efter innehållet)
 WIDTHS = {
     "publication": [5, 16, 42, None],
     "project": [6, 52, 10, 10],
     "person": [26, 10, 20, None],
     "organization": [36, 50, None],
 }
+
+
+def fit_widths(kind: str, total: int) -> list[int | None]:
+    """Kolumnbredder för en lista som är `total` tecken bred: titeln (och författarna) får det
+    som blir över, men aldrig mindre än i WIDTHS."""
+    base = WIDTHS[kind]
+    free = total - 2 * len(base) - 2  # 1 tecken utfyllnad per sida och kolumn, plus rullningslist
+    if kind == "publication":
+        rest = max(free - base[0] - base[1], base[2])
+        title = max(rest * 3 // 5, base[2])
+        return [base[0], base[1], title, max(rest - title, 10)]
+    if kind == "project":
+        return [base[0], max(free - base[0] - base[2] - base[3], base[1]), base[2], base[3]]
+    return base
+
 
 # Serversortering för sökning och sidindelade listor (fältnamnen provade mot testtjänsterna)
 SORT = {
@@ -186,10 +202,11 @@ def empty() -> Loader:
 
 # --------------------------------------------------------------------------- listrader
 
-def row(kind: str, d: dict, lang: str) -> list[str]:
+def row(kind: str, d: dict, lang: str, wide: bool = False) -> list[str]:
     if kind == "publication":
         authors = [person_name(p.get("PersonData") or {}) for p in d.get("Persons") or []]
-        a = ", ".join(authors[:3]) + (" m.fl." if len(authors) > 3 else "")
+        n = 10 if wide else 3
+        a = ", ".join(authors[:n]) + (" m.fl." if len(authors) > n else "")
         return [
             str(d.get("Year") or ""),
             loc(d.get("PublicationType"), lang, "Name"),

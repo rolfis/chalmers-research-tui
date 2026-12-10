@@ -59,6 +59,7 @@ Se `config.example.toml` för hela mallen. Några regler:
 | `Enter` | Hämta hela posten (detaljvyn uppdateras) |
 | `r` | Relaterat: publikationer, projekt, personer, enheter, finansiärer |
 | `Esc` / `Backspace` | Tillbaka till föregående lista |
+| `v` | Byt layout: lista och detaljer sida vid sida, eller listan över hela bredden med detaljerna under |
 | `x` | Visa rått JSON för vald post |
 | `l` | Byt språk sv/en |
 | `y` | Kopiera ID |

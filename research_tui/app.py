@@ -35,6 +35,7 @@ HELP = """\
   Esc / Backspace   tillbaka till föregående lista
 
 [b]Övrigt[/b]
+  v          byt layout (sida vid sida / lista överst)
   x          visa rått JSON     l   byt språk (sv/en)
   y          kopiera ID         o   öppna i webbläsaren
   q          avsluta            ?   den här hjälpen
@@ -116,6 +117,9 @@ class ResearchApp(App):
     #main { height: 1fr; }
     #results { width: 55%; }
     #detailbox { width: 45%; border-left: solid $primary; padding: 0 1; }
+    #main.stacked { layout: vertical; }
+    #main.stacked #results { width: 100%; height: 1fr; }
+    #main.stacked #detailbox { width: 100%; height: 1fr; border-left: none; border-top: solid $primary; }
     #status { height: 1; padding: 0 1; color: $text-muted; }
     """
     BINDINGS = [
@@ -127,6 +131,7 @@ class ResearchApp(App):
         Binding("r", "related", "Relaterat"),
         Binding("escape", "back", "Tillbaka"),
         Binding("backspace", "back", show=False),
+        Binding("v", "layout", "Layout"),
         Binding("x", "raw", "JSON"),
         Binding("l", "lang", "Språk"),
         Binding("y", "copy_id", "Kopiera ID"),
@@ -148,6 +153,7 @@ class ResearchApp(App):
         self.kind = "publication"
         self.lang = "sv"
         self.raw = False
+        self.stacked = False
         self.view: ViewState = ViewState("publication", "", E.empty())
         self.history: list[ViewState] = []
         self.roots: dict[str, ViewState] = {}
@@ -204,10 +210,14 @@ class ResearchApp(App):
     def _render_table(self) -> None:
         table = self.query_one("#results", DataTable)
         table.clear(columns=True)
-        for label, width in zip(E.COLUMNS[self.view.kind], E.WIDTHS[self.view.kind]):
+        kind = self.view.kind
+        # Bredden räknas från fönstret, inte tabellen: efter byte av layout är tabellens mått inaktuella
+        width = self.size.width if self.stacked else self.size.width * 55 // 100
+        widths = E.fit_widths(kind, width)
+        for label, width in zip(E.COLUMNS[kind], widths):
             table.add_column(label, width=width)
         for i, item in enumerate(self.view.items):
-            table.add_row(*E.row(self.view.kind, item, self.lang), key=str(i))
+            table.add_row(*E.row(kind, item, self.lang, wide=self.stacked), key=str(i))
         if self.view.items:
             table.move_cursor(row=min(self.view.cursor, len(self.view.items) - 1))
         self._show_detail()
@@ -353,6 +363,15 @@ class ResearchApp(App):
                 self.open_view(ViewState(opt.kind, opt.title, opt.loader))
 
         self.push_screen(RelatedMenu(options), chosen)
+
+    def action_layout(self) -> None:
+        self.stacked = not self.stacked
+        self.query_one("#main").set_class(self.stacked, "stacked")
+        self._render_table()
+
+    def on_resize(self) -> None:
+        if self.is_mounted:  # kolumnbredderna följer terminalens bredd
+            self._render_table()
 
     def action_raw(self) -> None:
         self.raw = not self.raw
