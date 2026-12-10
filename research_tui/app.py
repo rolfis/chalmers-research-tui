@@ -76,7 +76,8 @@ class RelatedMenu(ModalScreen["E.Related | None"]):
     def compose(self) -> ComposeResult:
         with Vertical():
             yield Static("[b]Gå vidare till[/b]  (Enter väljer, Esc stänger)")
-            yield OptionList(*[Option(o.label) for o in self.options])
+            yield OptionList(*[Option(Text(o.label, style=E.CHALMERS_STYLE if o.chalmers else ""))
+                               for o in self.options])
 
     def on_mount(self) -> None:
         self.query_one(OptionList).focus()

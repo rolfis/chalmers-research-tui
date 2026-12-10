@@ -93,6 +93,23 @@ def test_publication_details():
     assert E.day("2010-05-28T13:15:00") == "2010-05-28" and E.day("2022-06-02T22:00:00") == "2022-06-03"
 
 
+def test_chalmers_authors_first_in_related():
+    outside = {"PersonData": {"DisplayName": "Extern", "IdentifierCplPersonId": ["1"]},
+               "Organizations": [{"OrganizationData": {"Id": "uni", "DisplayPathEng": "Some University"}}]}
+    heinz = {"PersonData": {"DisplayName": "Andreas Heinz", "IdentifierCplPersonId": ["2"], "IdentifierCid": ["heinza"]},
+             "Organizations": [{"OrganizationData": {"Id": "sub", "DisplayNameSwe": "Subatomär",
+                                                     "IdentifierLdapCode": ["x"]}}]}
+    pub = {"Persons": [outside] * 30 + [heinz], "AffiliatedIdsChalmers": ["sub"]}
+    rel = E.related(None, "publication", pub, "sv")
+    assert rel[0].label == "Publikationer av Andreas Heinz [heinza]" and rel[0].chalmers
+    assert not rel[2].chalmers and len([r for r in rel if "Extern" in r.label]) == 14
+    text = E.render_detail("publication", pub, "sv", True)
+    assert "Författare (31, varav 1 Chalmers)" in text.plain and "Andreas Heinz [heinza]" in text.plain
+    assert [text.plain[s.start:s.end] for s in text.spans if s.style == E.CHALMERS_STYLE] == ["Andreas Heinz"]
+    # Sökträffar saknar AffiliatedIdsChalmers: då avgör sökvägen
+    assert E.is_chalmers_org({"DisplayPathSwe": "Chalmers, Fysik"}, set())
+
+
 def test_sort_items():
     pubs = [{"Year": 2010}, {"Year": None}, {"Year": 2023}, {"Year": "2015"}]
     assert [p["Year"] for p in E.sort_items("publication", pubs)] == [2023, "2015", 2010, None]

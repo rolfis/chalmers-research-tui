@@ -72,6 +72,11 @@ class Related:
     kind: str
     title: str
     loader: Loader
+    chalmers: bool = False
+
+
+# Stil för Chalmers-anknutna författare och enheter (cyan används redan för rubriker)
+CHALMERS_STYLE = "bold green"
 
 
 # --------------------------------------------------------------------------- hjälpare
@@ -153,6 +158,22 @@ def sort_items(kind: str, items: list[dict]) -> list[dict]:
 
 def org_name(o: dict, lang: str) -> str:
     return loc(o, lang, "DisplayName", "Name") or "(namnlös enhet)"
+
+
+def chalmers_ids(pub: dict) -> set[str]:
+    """Enheter som publikationen räknar som Chalmers-anknutna. Finns bara i den fullständiga posten."""
+    return set(pub.get("AffiliatedIdsChalmers") or [])
+
+
+def is_chalmers_org(o: dict, affiliated: set[str]) -> bool:
+    # Sökträffar saknar AffiliatedIdsChalmers; där stämmer sökvägens första led (90 av 91 i testdatan)
+    if affiliated:
+        return o.get("Id") in affiliated
+    return any((o.get(k) or "").startswith("Chalmers") for k in ("DisplayPathSwe", "DisplayPathEng"))
+
+
+def is_chalmers_author(p: dict, affiliated: set[str]) -> bool:
+    return any(is_chalmers_org(o.get("OrganizationData") or {}, affiliated) for o in p.get("Organizations") or [])
 
 
 # --------------------------------------------------------------------------- laddare
@@ -374,12 +395,18 @@ def _render_publication(t: Text, d: dict, lang: str, base: str) -> set[str]:
                 t.append(f"  {typ}\n", style="dim")
             t.append(f"    {', '.join(n for n in names if n)}\n")
 
-    _heading(t, "Författare")
-    for p in sorted(d.get("Persons") or [], key=lambda p: p.get("Order") or 0):
+    persons = sorted(d.get("Persons") or [], key=lambda p: p.get("Order") or 0)
+    affiliated = chalmers_ids(d)
+    n_chalmers = sum(is_chalmers_author(p, affiliated) for p in persons)
+    _heading(t, f"Författare ({len(persons)}, varav {n_chalmers} Chalmers)" if len(persons) > 1 else "Författare")
+    for p in persons:
         pd = p.get("PersonData") or {}
         role = p.get("Role") or {}
         orgs = [loc(o.get("OrganizationData"), lang, "DisplayName") for o in p.get("Organizations") or []]
-        t.append(f"  {person_name(pd)}")
+        t.append("  ")
+        t.append(person_name(pd), style=CHALMERS_STYLE if is_chalmers_author(p, affiliated) else "")
+        if first(pd, "IdentifierCid"):
+            t.append(f" [{first(pd, 'IdentifierCid')}]", style="dim")
         if role.get("NameEng") not in (None, "Author"):
             t.append(f" ({loc(role, lang, 'Name').lower()})")
         if orgs:
@@ -491,7 +518,12 @@ def related(c: ResearchClient, kind: str, d: dict, lang: str) -> list[Related]:
     out: list[Related] = []
     if kind == "publication":
         seen: set[str] = set()
-        for p in (d.get("Persons") or [])[:15]:
+        affiliated = chalmers_ids(d)
+        persons = d.get("Persons") or []
+        # Alla Chalmersförfattare först, oavsett plats i listan; övriga fyller på upp till 15
+        chalmers = [p for p in persons if is_chalmers_author(p, affiliated)]
+        others = [p for p in persons if not is_chalmers_author(p, affiliated)]
+        for p in chalmers + others[:max(0, 15 - len(chalmers))]:
             pd = p.get("PersonData") or {}
             name = person_name(pd)
             if first(pd, "IdentifierCplPersonId"):
@@ -500,9 +532,12 @@ def related(c: ResearchClient, kind: str, d: dict, lang: str) -> list[Related]:
                 params = {"orcid": first(pd, "IdentifierOrcid")}
             else:
                 continue
+            cid = first(pd, "IdentifierCid")
             out.append(Related(
-                f"Publikationer av {name}", "publication", f"Publikationer av {name}",
+                f"Publikationer av {name}" + (f" [{cid}]" if cid else ""), "publication",
+                f"Publikationer av {name}",
                 paged(c, "publications", "/api/PublicationsConnectedToPerson", "Publications", **params),
+                chalmers=is_chalmers_author(p, affiliated),
             ))
             for o in p.get("Organizations") or []:
                 od = o.get("OrganizationData") or {}
@@ -514,6 +549,7 @@ def related(c: ResearchClient, kind: str, d: dict, lang: str) -> list[Related]:
                         f"Publikationer från {on}", "publication", f"Publikationer från {on}",
                         paged(c, "publications", "/api/PublicationsConnectedToOrganization",
                               "Publications", ldapCode=code, recursiveSearch="true"),
+                        chalmers=is_chalmers_org(od, affiliated),
                     ))
         for p in d.get("Project") or []:
             pd = p.get("ProjectData") or {}
